@@ -68,10 +68,37 @@ class DemoRunRequest(BaseModel):
         ),
     )
     image_name: str = Field(default="patrol-frame-demo", max_length=64)
-    initial_limit: int = Field(default=22, ge=3, le=4096)
-    changed_limit: int = Field(default=40, ge=3, le=4096)
-    advance_before_change_ms: int = Field(default=33, ge=0, le=100_000)
-    max_total_ms: int = Field(default=2000, ge=1, le=10_000_000)
+    initial_limit: int = Field(
+        default=22,
+        ge=3,
+        le=4096,
+        description="演示开始时的图像分段上限（含 2 字节段头）。",
+    )
+    changed_limit: int = Field(
+        default=40,
+        ge=3,
+        le=4096,
+        description="暂停后应用的新分段上限；只影响之后新切的段。",
+    )
+    advance_before_change_ms: int = Field(
+        default=33,
+        ge=0,
+        le=100_000,
+        description=(
+            "暂停时刻（模拟毫秒，从时钟 0 起）。到该时刻必须正有一个图像段"
+            "在发送，且其后还有未切分的图像数据：暂停为 0、落在帧边界、"
+            "落在图像开始发送之前、落在末段上或图像已交付，均返回 422。"
+        ),
+    )
+    max_total_ms: int = Field(
+        default=2000,
+        ge=1,
+        le=10_000_000,
+        description=(
+            "总时限（模拟毫秒），从时钟 0 算起，包含暂停前的发送时间。"
+            "预计交付时刻大于该值返回 422；恰好等于该值视为成功。"
+        ),
+    )
 
 
 # ---------------------------------------------------------------- responses

@@ -428,15 +428,27 @@ class LinkEngine:
         self.next_frame_id += 1
         return frame_id
 
-    def estimate_ms_to_deliver(self, image_id: Optional[int] = None) -> int:
+    def estimate_ms_to_deliver(
+        self,
+        image_id: Optional[int] = None,
+        segment_limit: Optional[int] = None,
+    ) -> int:
         """Exact wire time remaining until the target image is delivered.
 
-        Only valid while nothing new is submitted and no limit/frame changes
-        happen in between.  Sync frames queue ahead of all image segments, so
+        Only valid while nothing new is submitted and no frame changes happen
+        in between.  Sync frames queue ahead of the next image segment, so
         their bytes are added first; each queued image is then measured with
-        the current segment capacity.
+        the current segment capacity, or with ``segment_limit`` when given
+        (used to price a pending limit change *before* applying it).
         """
         with self._lock:
+            limit = self.segment_limit if segment_limit is None else segment_limit
+            capacity = limit - SEGMENT_HEADER_BYTES
+            if capacity < 1:
+                raise ValueError(
+                    "segment_limit must fit the header plus 1 data byte"
+                )
+
             if image_id is not None:
                 job = self.images.get(image_id)
                 if job is None:
@@ -447,9 +459,18 @@ class LinkEngine:
             total = 0
             if self.active is not None:
                 total += self.active.wire_bytes - self.active.bytes_received
+                if (
+                    image_id is not None
+                    and self.active.kind == "image"
+                    and self.active.image_id == image_id
+                    and self.active.last_segment
+                ):
+                    # The image is delivered the moment this segment ends;
+                    # anything queued behind it cannot delay it further.
+                    return total
+
             total += sum(job.wire_bytes for job in self.sync_queue)
 
-            capacity = self.segment_limit - SEGMENT_HEADER_BYTES
             for job in self.image_queue:
                 data_left = job.original_bytes - job.offset
                 segments = (data_left + capacity - 1) // capacity

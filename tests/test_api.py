@@ -227,3 +227,117 @@ def test_demo_endpoint_runs_the_integration_scenario():
     sizes = sorted({s["wire_bytes"] for s in body["image"]["segments"]})
     assert len(sizes) >= 2
     assert max(sizes) == 40
+
+
+def _demo_steps(body: dict) -> dict[str, dict]:
+    return {step["action"]: step for step in body["steps"]}
+
+
+def test_demo_pauses_at_a_real_segment_boundary_not_before_the_image():
+    """Pause ms must land *inside* a segment, with image data still to send."""
+    response = client.post("/demo/run", json={"advance_before_change_ms": 23})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+
+    pause = _demo_steps(body)["advance_into_mid_transmission"]
+    assert pause["clock_ms"] == 23
+    in_flight = pause["detail"]["in_flight_frame"]
+    assert in_flight["kind"] == "image"
+    assert in_flight["segment_seq"] == 1
+    assert in_flight["started_ms"] == 22
+    assert 0 < in_flight["bytes_received"] < in_flight["wire_bytes"]
+    assert in_flight["last_segment"] is False
+    assert body["received_summary"]["image_started_before_pause"] is True
+    assert body["received_summary"]["data_left_after_paused_segment"] is True
+
+    # The in-flight segment keeps its original length...
+    seg0, seg1 = body["image"]["segments"][0], body["image"]["segments"][1]
+    assert seg1["wire_bytes"] == 22
+    assert seg1["completed_ms"] == 44
+    # ...then the sync frame is sent, then the new limit applies to new cuts.
+    sync = body["sync_frames"][0]
+    assert sync["started_ms"] == 44
+    assert seg0["wire_bytes"] == 22
+    assert [s["wire_bytes"] for s in body["image"]["segments"][2:3]] == [40]
+
+    # /received remains the source of truth after the demo.
+    received = client.get("/received").json()
+    sync_frame = [f for f in received["frames"] if f["kind"] == "sync"][0]
+    assert sync_frame["started_ms"] == 44
+    assert sync_frame["completed_ms"] == body["sync_frames"][0]["completed_ms"]
+    assert received["frame_count"] == len(received["frames"])
+
+
+def test_demo_pause_zero_is_rejected_because_image_never_started():
+    response = client.post("/demo/run", json={"advance_before_change_ms": 0})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "暂停毫秒为 0" in detail
+    assert "尚未开始发送" in detail
+    # The rejected run is rolled back; no sync frame was slipped in ahead.
+    assert client.get("/received").json()["frame_count"] == 0
+    assert client.get("/state").json()["clock_ms"] == 0
+
+
+@pytest.mark.parametrize(
+    ("pause_ms", "reason"),
+    [
+        (22, "帧边界"),  # exactly the end of segment 0
+        (44, "帧边界"),  # exactly the end of segment 1
+        (529, "最后一段"),  # inside the final segment: no bytes left to re-cut
+        (540, "太晚"),  # image already delivered
+        (900, "太晚"),
+    ],
+)
+def test_demo_rejects_unusable_pause_points(pause_ms, reason):
+    response = client.post("/demo/run", json={"advance_before_change_ms": pause_ms})
+    assert response.status_code == 422
+    assert reason in response.json()["detail"]
+    # A 422 leaves no half-run demo behind.
+    assert client.get("/received").json()["frame_count"] == 0
+
+
+def test_demo_total_limit_counts_time_before_the_pause_and_exact_fit_passes():
+    # Default pause 33 ms, total wire time from t=0 is 555 ms.
+    body = client.post("/demo/run", json={"max_total_ms": 555}).json()
+    assert body["ok"] is True
+    summary = body["received_summary"]
+    assert summary["delivered_ms"] == 555
+    assert summary["delivered_ms"] == summary["predicted_delivery_ms"]
+    assert summary["predicted_delivery_ms"] == (
+        summary["pause_ms"] + summary["predicted_additional_ms"]
+    )
+    assert summary["total_time_within_limit"] is True
+    assert summary["delivery_exactly_at_limit"] is True
+
+    # One millisecond short: rejected, with the numbers in the message.
+    short = client.post("/demo/run", json={"max_total_ms": 554})
+    assert short.status_code == 422
+    detail = short.json()["detail"]
+    assert "总时限不足" in detail
+    assert "555 ms" in detail
+    assert "max_total_ms=554" in detail
+
+    # A later pause eats into the same total budget.
+    late = client.post(
+        "/demo/run",
+        json={"advance_before_change_ms": 300, "max_total_ms": 560},
+    )
+    assert late.status_code == 422
+    assert "568 ms" in late.json()["detail"]
+
+
+def test_demo_reports_new_limit_in_prediction_before_applying_it():
+    """Prediction uses changed_limit even though the old limit was still live."""
+    body = client.post(
+        "/demo/run",
+        json={"advance_before_change_ms": 23, "initial_limit": 22, "changed_limit": 3},
+    ).json()
+    summary = body["received_summary"]
+    assert body["ok"] is True
+    # Re-cutting 494 remaining bytes at 1 data byte/segment is far slower
+    # than at the old 20-byte capacity; the prediction must reflect that.
+    assert summary["segment_limits_seen_by_segments"] == [3, 22]
+    assert summary["delivered_ms"] == summary["predicted_delivery_ms"]
+    assert summary["delivered_ms"] > 1000

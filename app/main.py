@@ -294,6 +294,7 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
             status_code=422,
             detail=f"changed_limit 需在 {MIN_SEGMENT_LIMIT}..{MAX_SEGMENT_LIMIT}。",
         )
+    pause_ms = request.advance_before_change_ms
 
     steps: list[DemoStep] = []
     submitted = engine.submit_image(name=request.image_name, content=content)
@@ -308,6 +309,7 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
 
     limit_result = engine.change_segment_limit(request.initial_limit)
     if not limit_result["applied"]:
+        engine.reset()
         raise HTTPException(status_code=422, detail=limit_result["message"])
     steps.append(
         DemoStep(
@@ -318,20 +320,70 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
         )
     )
 
-    if request.advance_before_change_ms:
-        advanced = engine.advance(request.advance_before_change_ms)
-        steps.append(
-            DemoStep(
-                step=3,
-                action="advance_into_mid_transmission",
-                clock_ms=engine.clock_ms,
-                detail={
-                    "advanced_ms": advanced["advanced_ms"],
-                    "frames_completed": advanced["frames_completed"],
-                    "in_flight_frame": advanced["state"]["in_flight_frame"],
-                    "segment_limit": advanced["state"]["segment_limit"],
-                },
-            )
+    # ---- pause at the requested instant, then insist on a real mid-image cut.
+    if pause_ms > 0:
+        advanced = engine.advance(pause_ms)
+        pause_view = {
+            "advanced_ms": advanced["advanced_ms"],
+            "frames_completed": advanced["frames_completed"],
+            "in_flight_frame": advanced["state"]["in_flight_frame"],
+            "segment_limit": advanced["state"]["segment_limit"],
+        }
+    else:
+        pause_view = {
+            "advanced_ms": 0,
+            "frames_completed": [],
+            "in_flight_frame": None,
+            "segment_limit": engine.segment_limit,
+        }
+    steps.append(
+        DemoStep(
+            step=3,
+            action="advance_into_mid_transmission",
+            clock_ms=engine.clock_ms,
+            detail=pause_view,
+        )
+    )
+
+    detail = engine.get_image(submitted["image_id"])
+    assert detail is not None
+    in_flight = engine.get_state()["in_flight_frame"]
+
+    def _pause_rejected(reason: str) -> None:
+        # A rejected demo must not leave a half-run scenario behind.
+        engine.reset()
+        raise HTTPException(status_code=422, detail=reason)
+
+    if pause_ms == 0:
+        _pause_rejected(
+            "暂停毫秒为 0：时钟未推进，图像尚未开始发送，无法在中途插入对时帧。"
+            f"请把 advance_before_change_ms 设为 1..{request.initial_limit - 1}"
+            " 之间、落在首个图像段内部的时刻。"
+        )
+    if detail["status"] == "delivered":
+        _pause_rejected(
+            f"暂停时刻 {pause_ms} ms 太晚：图像已在 {detail['delivered_ms']} ms "
+            "交付完毕，没有可插入对时帧的中途时刻。"
+        )
+    if (
+        in_flight is None
+        or in_flight["kind"] != "image"
+        or in_flight["image_id"] != submitted["image_id"]
+    ):
+        _pause_rejected(
+            f"暂停时刻 {pause_ms} ms 落在了帧边界上，当前没有正在发送的图像段；"
+            "请换一个段内的暂停毫秒。"
+        )
+    if in_flight["bytes_received"] <= 0 or in_flight["started_ms"] >= pause_ms:
+        _pause_rejected(
+            f"暂停时刻 {pause_ms} ms 时图像尚未开始发送；"
+            "请把暂停毫秒设为图像开始发送之后、该段发完之前。"
+        )
+    if in_flight["last_segment"]:
+        _pause_rejected(
+            f"暂停时刻 {pause_ms} ms 落在最后一段（段号 {in_flight['segment_seq']}）上，"
+            "其后不再有未切分的图像数据，无法演示“改上限后续切剩余字节”。"
+            "请提前暂停或减小 initial_limit。"
         )
 
     sync_note = "mid-image time sync"
@@ -368,21 +420,30 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
         )
     )
 
-    predicted_ms = engine.estimate_ms_to_deliver(submitted["image_id"])
+    # Price the rest of the transfer with the *new* limit (the current segment
+    # keeps its original length, the sync frame jumps the queue, the remaining
+    # image bytes are re-cut).  Total time is measured from simulation clock 0.
+    remaining_ms = engine.estimate_ms_to_deliver(
+        submitted["image_id"], segment_limit=request.changed_limit
+    )
     clock_at_prediction = engine.clock_ms
-    if predicted_ms > request.max_total_ms:
-        raise HTTPException(
-            status_code=422,
-            detail=f"预计还需 {predicted_ms} ms 才能交付，超过 max_total_ms。",
+    total_required_ms = clock_at_prediction + remaining_ms
+    if total_required_ms > request.max_total_ms:
+        _pause_rejected(
+            f"总时限不足：暂停于 {clock_at_prediction} ms，之后仍需 {remaining_ms} ms，"
+            f"预计在 {total_required_ms} ms 才交付，超过 max_total_ms="
+            f"{request.max_total_ms} ms。请增大 max_total_ms 或提前暂停。"
         )
-    advanced = engine.advance(predicted_ms)
+
+    advanced = engine.advance(remaining_ms)
     steps.append(
         DemoStep(
             step=7,
             action="advance_until_delivery",
             clock_ms=engine.clock_ms,
             detail={
-                "predicted_ms_to_deliver": predicted_ms,
+                "predicted_ms_to_deliver": remaining_ms,
+                "predicted_delivery_ms": total_required_ms,
                 "advanced_ms": advanced["advanced_ms"],
                 "idle_ms": advanced["idle_ms"],
                 "delivered_images": [
@@ -399,19 +460,54 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
     image_frames = [f for f in received_frames if f["kind"] == "image"]
     expected_wire = sum(f["wire_bytes"] for f in received_frames)
 
+    # Frames take the line one after another from t=0, so arrival times must
+    # line up byte for byte; this is what /received exposes after the demo.
+    cursor = 0
+    timeline_consistent = True
+    for frame in received_frames:
+        if (
+            frame["started_ms"] != cursor
+            or frame["first_byte_arrival_ms"] != cursor + 1
+            or frame["last_byte_arrival_ms"] != cursor + frame["wire_bytes"]
+            or frame["completed_ms"] != cursor + frame["wire_bytes"]
+        ):
+            timeline_consistent = False
+        cursor += frame["wire_bytes"]
+
+    sync_started = [f["started_ms"] for f in sync_frames]
+    sync_completed = [f["completed_ms"] for f in sync_frames]
+    delivered_ms = detail["delivered_ms"]
+
     checks = {
+        "pause_ms": pause_ms,
+        "in_flight_at_pause": in_flight,
+        "image_started_before_pause": bool(
+            in_flight and in_flight["started_ms"] < pause_ms
+        ),
+        "data_left_after_paused_segment": bool(in_flight and in_flight["last_segment"] is False),
         "image_delivered": detail["status"] == "delivered",
         "image_verified_sha256": detail["verified"],
         "original_bytes": detail["original_bytes"],
         "assembled_data_bytes": detail["data_bytes_assembled"],
-        "delivered_ms": detail["delivered_ms"],
-        "predicted_additional_ms": predicted_ms,
-        "predicted_delivery_ms": clock_at_prediction + predicted_ms,
-        "delivery_matched_prediction": (
-            detail["delivered_ms"] == clock_at_prediction + predicted_ms
+        "delivered_ms": delivered_ms,
+        "predicted_additional_ms": remaining_ms,
+        "predicted_delivery_ms": total_required_ms,
+        "delivery_matched_prediction": delivered_ms == total_required_ms,
+        "max_total_ms": request.max_total_ms,
+        "total_time_within_limit": bool(
+            delivered_ms is not None and delivered_ms <= request.max_total_ms
         ),
+        "delivery_exactly_at_limit": delivered_ms == request.max_total_ms,
         "sync_frames_sent_during_image_transfer": len(sync_frames),
-        "sync_frame_completed_ms": [f["completed_ms"] for f in sync_frames],
+        "sync_frame_started_ms": sync_started,
+        "sync_frame_completed_ms": sync_completed,
+        "sync_sent_after_pause_before_delivery": bool(
+            sync_frames
+            and all(started is not None and started >= pause_ms for started in sync_started)
+            and all(done is not None for done in sync_completed)
+            and min(sync_completed) < delivered_ms
+        ),
+        "received_timeline_consistent": timeline_consistent,
         "segment_limit_after_change": engine.segment_limit,
         "segment_limits_seen_by_segments": sorted(
             {
@@ -433,6 +529,11 @@ def run_demo(request: DemoRunRequest) -> DemoResult:
         and checks["invalid_limit_rejected"]
         and checks["wire_bytes_received"] == checks["wire_bytes_expected"]
         and checks["delivery_matched_prediction"]
+        and checks["total_time_within_limit"]
+        and checks["image_started_before_pause"]
+        and checks["data_left_after_paused_segment"]
+        and checks["sync_sent_after_pause_before_delivery"]
+        and checks["received_timeline_consistent"]
         and len(sync_frames) == 1
         and all(f["completed_ms"] is not None for f in sync_frames)
     )

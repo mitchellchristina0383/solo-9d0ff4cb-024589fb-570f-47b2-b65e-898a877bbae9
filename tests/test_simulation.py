@@ -371,6 +371,47 @@ def test_estimate_ms_to_deliver_matches_actual_for_several_images():
     assert engine.get_image(2)["delivered_ms"] == 4 + predicted_b
 
 
+def test_estimate_can_price_a_pending_limit_change():
+    """Pricing a planned limit change must not require applying it first."""
+    engine = LinkEngine(segment_limit=10)  # capacity 8
+    engine.submit_image("img", b"X" * 40)
+    engine.advance(4)  # segment 1 (10 wire) partially sent, 32 data left
+    engine.submit_sync(b"SYNC")
+
+    # At limit 10: 6 remaining of seg1 + 4 sync + 4 segments of (2+8)=40
+    assert engine.estimate_ms_to_deliver(1) == 6 + 4 + 40
+    # At limit 20: 6 + 4 sync + 2 segments of (2+18)=36 (32 data bytes)
+    assert engine.estimate_ms_to_deliver(1, segment_limit=20) == 6 + 4 + 36
+
+    engine.change_segment_limit(20)
+    assert engine.estimate_ms_to_deliver(1) == 6 + 4 + 36
+    engine.advance(6 + 4 + 36)
+    assert engine.get_image(1)["delivered_ms"] == 4 + 6 + 4 + 36
+
+    with pytest.raises(ValueError):
+        engine.estimate_ms_to_deliver(1, segment_limit=SEGMENT_HEADER_BYTES)
+
+
+def test_estimate_stops_at_target_last_segment_even_with_sync_queued():
+    engine = LinkEngine(segment_limit=10)  # capacity 8
+    engine.submit_image("img", b"X" * 8)  # exactly one last segment
+    engine.advance(2)
+    engine.submit_sync(b"QUEUED-BEHIND")
+
+    # Wire length is 2 header + 8 data = 10; 2 ms already sent.
+    # The image is delivered when its last segment ends; the sync queued
+    # afterwards cannot push the delivery time out.
+    assert engine.estimate_ms_to_deliver(1) == 8
+    engine.advance(8)
+    assert engine.get_image(1)["delivered_ms"] == 10
+    # The sync frame is still queued, not started, right after delivery.
+    assert engine.get_received(kind="sync")["frame_count"] == 0
+
+    # Without a target the queued sync still counts.
+    assert engine.estimate_ms_to_deliver() == len(b"QUEUED-BEHIND")
+
+
+
 def test_rejected_limit_while_sync_in_flight_reports_that_frame():
     engine = LinkEngine(segment_limit=10)
     engine.submit_sync(b"SYNC-FRAME")
